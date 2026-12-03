@@ -29,8 +29,17 @@ def native(doc,body,run=None):
     result=subprocess.run(['node',str(ROOT/'scripts/native-ledger.mjs')],input=json.dumps({'doc':doc,'body':body,'run':run},default=str),capture_output=True,text=True,encoding='utf8',timeout=20)
     if result.returncode:
         code=result.stderr if result.stderr in ('bad','missing','unsupported') else 'native'
-        raise Reject(code,501 if code=='unsupported' else 400)
-    return json.loads(result.stdout)
+        if body.get('op') in ('storyOffers','storyValidate'):
+            stage=body.get('stage');stage=stage if isinstance(stage,str) and stage in RULES['stages'] else 'invalid'
+            print(f'story_rejected version=1 phase={body["op"]} stage={stage} code={code}',flush=True)
+        field={'storyValidate':'story.settlement','secondJobsValidate':'character.rules'}.get(body.get('op'))
+        raise Reject(code,501 if code=='unsupported' else 400,**({'field':field} if field else {}))
+    reply=json.loads(result.stdout)
+    if body.get('op')=='secondJobsValidate' and (not isinstance(reply,dict) or type(reply.get('starterGrantsVersion')) is not int or reply['starterGrantsVersion']!=1):
+        raise Reject('nativeVersion',503)
+    if body.get('op')=='storyValidate' and (not isinstance(reply,dict) or type(reply.get('storyGrantsVersion')) is not int or reply['storyGrantsVersion']!=1):
+        raise Reject('nativeVersion',503)
+    return reply
 
 def connect(): return psycopg.connect(DSN,row_factory=dict_row)
 def password_hash(password,salt=None):
@@ -75,25 +84,41 @@ def client_reply(value):
 def save_reply(account):
     return client_reply({k:account[k] for k in ('id','name','rev','doc','recovery')})|{'pending':[]}
 
-def validate_projection(old_doc,new_doc):
+def validate_projection(old_doc,new_doc,story_items=(),drop=None,wipe=False):
     old=json.loads(old_doc.get('account.v1','{}'));new=json.loads(new_doc.get('account.v1','{}'))
+    if drop is None:drop=[]
+    if not isinstance(drop,list) or len(drop)>100 or any(not isinstance(uid,str) or len(uid)>80 for uid in drop):raise Reject('bad')
+    if type(wipe) is not bool:raise Reject('bad')
+    old_chars={c['id']:c for c in json.loads(old_doc.get('characters.v1','[]'))}
+    chars={c['id']:c for c in json.loads(new_doc.get('characters.v1','[]'))}
+    deleted=set(old_chars)-set(chars)
+    if wipe:
+        if chars or new.get('inventory') or new.get('cards') or json.loads(new_doc.get('pets.v1','{}')).get('pets'):raise Reject('authority',403)
+        old={}
     for field,default in [('kafra',0),('materials',{}),('jewels',{}),('dust',0),('unlocks',[])]:
         if old.get(field,default)!=new.get(field,default):raise Reject('authority',403)
     before={x['uid']:x for x in old.get('inventory',[])}
     after={x['uid']:x for x in new.get('inventory',[])}
-    if len(after)!=len(new.get('inventory',[])) or not set(before)<=set(after):raise Reject('authority',403)
-    existing={c['id'] for c in json.loads(old_doc.get('characters.v1','[]'))}
-    chars={c['id']:c for c in json.loads(new_doc.get('characters.v1','[]'))}
+    removed=set(before)-set(after)
+    if len(after)!=len(new.get('inventory',[])):raise Reject('authority',403)
+    for uid in removed:
+        if uid not in drop and before[uid].get('owner') not in deleted:raise Reject('authority',403)
+        if any(uid in c.get('equipped',{}).values() for c in chars.values()):raise Reject('authority',403)
+    existing=set(old_chars)
+    story_grants={item['uid']:item for item in story_items}
     for uid,item in after.items():
         if uid in before:
-            for field in ('itemId','quality','affixes','ilvl','tier','refine'):
+            for field in ('itemId','quality','affixes','ilvl','tier','refine','owner'):
                 if item.get(field)!=before[uid].get(field):raise Reject('authority',403)
         else:
+            if uid in story_grants:
+                if item!=story_grants[uid]:raise Reject('authority',403)
+                continue
             definition=RULES['items'].get(str(item.get('itemId')),{})
             owner=item.get('owner')
             # The shipped character creator may supply a starter without an owner field.
-            candidates=[c for cid,c in chars.items() if cid not in existing and c['job'] in definition.get('jobs',[])]
-            if not definition.get('starter') or not candidates or owner is not None and owner not in chars:raise Reject('authority',403)
+            candidates=[c for cid,c in chars.items() if cid not in existing and (not definition.get('jobs') or c['job'] in definition['jobs'])]
+            if not definition.get('starter') or not candidates or owner is not None and not any(c['id']==owner for c in candidates):raise Reject('authority',403)
             if item.get('quality',0)!=0 or item.get('affixes',[]):raise Reject('authority',403)
     def total_cards(account):
         counts={}
@@ -104,13 +129,28 @@ def validate_projection(old_doc,new_doc):
             for card in item.get('cards',[]):
                 if card:counts[str(card)]=counts.get(str(card),0)+1
         return {k:v for k,v in counts.items() if v}
-    if total_cards(old)!=total_cards(new):raise Reject('authority',403)
+    # Character deletion destroys its bound starter gear; explicit discards
+    # return socketed cards through the original K5/Ku builder.
+    retained=old|{'inventory':[item for item in old.get('inventory',[]) if item['uid'] not in removed or item.get('owner') not in deleted or item['uid'] in drop]}
+    if total_cards(retained)!=total_cards(new):raise Reject('authority',403)
 
 def authenticate(con,token):
     digest=hashlib.sha256(token.encode()).hexdigest()
     row=con.execute('SELECT a.* FROM localro.accounts a JOIN localro.sessions s ON s.account=a.id WHERE s.token=%s AND s.expires>now() FOR UPDATE OF a',(digest,)).fetchone()
     if not row: raise Reject('session',401)
-    return upgrade_second_jobs(con,row)
+    return upgrade_projection(con,upgrade_second_jobs(con,row))
+
+def upgrade_projection(con,a):
+    version='projection-normalize-1'
+    if not json.loads(a['doc'].get('characters.v1','[]')):return a
+    if con.execute('SELECT 1 FROM localro.services WHERE account=%s AND key=%s',(a['id'],version)).fetchone():return a
+    result=native(a['doc'],{'op':'projectionNormalize'})
+    if type(result.get('projectionVersion')) is not int or result['projectionVersion']!=1:raise Reject('nativeVersion',503)
+    if result['doc']!=a['doc']:
+        con.execute('INSERT INTO localro.migrations(account,version,before_doc) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING',(a['id'],version,Jsonb(a['doc'])))
+        a=con.execute('UPDATE localro.accounts SET doc=%s,rev=rev+1 WHERE id=%s RETURNING *',(Jsonb(result['doc']),a['id'])).fetchone()
+    con.execute('INSERT INTO localro.services VALUES(%s,%s,%s)',(a['id'],version,Jsonb({'version':1})))
+    return a
 
 def upgrade_second_jobs(con,a):
     chars=json.loads(a['doc'].get('characters.v1','[]'))
@@ -119,6 +159,28 @@ def upgrade_second_jobs(con,a):
     if not result['changed']:return a
     con.execute('INSERT INTO localro.migrations(account,version,before_doc) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING',(a['id'],LOCAL_VERSION,Jsonb(a['doc'])))
     return con.execute('UPDATE localro.accounts SET doc=%s,rev=rev+1 WHERE id=%s RETURNING *',(Jsonb(result['doc']),a['id'])).fetchone()
+
+
+def story_offer(con,account,run,legacy=False):
+    key='story-offer:'+run['id']
+    row=con.execute('SELECT value FROM localro.services WHERE account=%s AND key=%s',(account['id'],key)).fetchone()
+    if row:return row['value']
+    value=native(account['doc'],{'op':'storyOffers','stage':run['stage'],'char':run['character_id'],'skip':run['request'].get('skip') is True})
+    if type(value.get('version')) is not int or value['version']!=1:raise Reject('nativeVersion',503)
+    if legacy:value=value|{'legacy':True}
+    claimed=con.execute('SELECT 1 FROM localro.services WHERE account=%s AND key=%s',
+                        (account['id'],'story-claimed:'+run['character_id']+':'+run['stage'])).fetchone()
+    if claimed:value=value|{'offers':[]}
+    con.execute('INSERT INTO localro.services VALUES(%s,%s,%s)',(account['id'],key,Jsonb(value)))
+    return value
+
+
+def run_reply(con,account,run):
+    result={'run':run['id'],'cap':run_cap(run['stage'],run['request']),'inc':0}
+    if RULES['stages'][run['stage']].get('story'):
+        offered=story_offer(con,account,run)
+        result|={'storyOffersVersion':offered['version'],'storyOffers':offered['offers']}
+    return result
 
 def dispatch(method,action,b,token):
     with connect() as con:
@@ -135,7 +197,7 @@ def dispatch(method,action,b,token):
                 saved=a['password_hash'] if a else '0'*32+':'+'0'*128
                 if not hmac.compare_digest(saved,password_hash(password,saved.split(':')[0])) or not a: raise Reject('credentials',401)
             if action=='register':native({}, {'op':'secondJobsValidate','next':doc})
-            a=upgrade_second_jobs(con,a)
+            a=upgrade_projection(con,upgrade_second_jobs(con,a))
             raw=secrets.token_urlsafe(32)
             con.execute('INSERT INTO localro.sessions(token,account) VALUES(%s,%s)',(hashlib.sha256(raw.encode()).hexdigest(),a['id']))
             return save_reply(a)|{'token':raw}
@@ -151,7 +213,10 @@ def dispatch(method,action,b,token):
             if old:
                 if old['digest']!=digest: raise Reject('intent',409)
                 return client_reply(old['reply'])
-            if b.get('rev')!=a['rev']: raise Reject('conflict',409,rev=a['rev'],doc=a['doc'])
+            if b.get('rev')!=a['rev']:
+                base=b.get('rev')
+                print(f'save_conflict code=revision wid={wid} base={base if type(base) is int else "invalid"} current={a["rev"]}',flush=True)
+                raise Reject('conflict',409,rev=a['rev'],doc=a['doc'])
             if 'doc' in b: doc=valid_doc(b['doc'])
             else:
                 patch=b.get('patch')
@@ -161,7 +226,6 @@ def dispatch(method,action,b,token):
                     if v is None: doc.pop(k,None)
                     else: doc[k]=v
                 valid_doc(doc)
-            validate_projection(a['doc'],doc)
             proof=None
             if b.get('run'):
                 if not isinstance(b['run'],str) or not 1<=len(b['run'])<=80:raise Reject('bad')
@@ -169,7 +233,25 @@ def dispatch(method,action,b,token):
             elif isinstance(b.get('rk'),dict):
                 if not isinstance(b['rk'].get('key'),str) or not 1<=len(b['rk']['key'])<=80:raise Reject('bad')
                 proof=con.execute('SELECT * FROM localro.runs WHERE key=%s AND account=%s',(b['rk'].get('key'),aid)).fetchone()
-            native(a['doc'],{'op':'secondJobsValidate','next':doc,'castle':bool(proof and proof['stage']=='prt_castle'),'growth':bool(proof)})
+            if b.get('run') and not proof:raise Reject('run',403)
+            story_items=[]
+            unfinished_story=None
+            if b.get('run') and proof and RULES['stages'][proof['stage']].get('story'):
+                offered=story_offer(con,a,proof,legacy=True)
+                claim_key='story-claimed:'+proof['character_id']+':'+proof['stage']
+                claimed=con.execute('SELECT 1 FROM localro.services WHERE account=%s AND key=%s',(aid,claim_key)).fetchone()
+                validation=native(a['doc'],{'op':'storyValidate','next':doc,'char':proof['character_id'],'stage':proof['stage'],
+                    'offer':offered,'consumed':bool(proof['result'] or claimed),'skip':proof['request'].get('skip') is True,'elapsed':max(0,time.time()-proof['started'].timestamp())})
+                if offered.get('legacy') and validation['doc']!=doc:
+                    con.execute('INSERT INTO localro.migrations(account,version,before_doc) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING',
+                                (aid,'story-claim:'+proof['id'],Jsonb(doc)))
+                doc=validation['doc'];story_items=validation['items']
+                unfinished_story=validation.get('unfinishedStory')
+                if story_items:con.execute('INSERT INTO localro.services VALUES(%s,%s,%s)',(aid,claim_key,Jsonb({'run':proof['id'],'uids':[item['uid'] for item in story_items]})))
+            validate_projection(a['doc'],doc,story_items,drop=b.get('drop',[]),wipe=b.get('wipe',False))
+            if b.get('wipe'):
+                con.execute('INSERT INTO localro.migrations(account,version,before_doc) VALUES(%s,%s,%s)',(aid,'wipe:'+wid,Jsonb(a['doc'])))
+            native(a['doc'],{'op':'secondJobsValidate','next':doc,'castle':bool(proof and proof['stage']=='prt_castle'),'growth':bool(proof),'storyItems':story_items})
             before_chars={c['id']:c for c in json.loads(a['doc'].get('characters.v1','[]'))}
             for character in json.loads(doc.get('characters.v1','[]')):
                 before=before_chars.get(character['id'])
@@ -181,6 +263,11 @@ def dispatch(method,action,b,token):
                 con.execute('UPDATE localro.runs SET result=coalesce(result,%s) WHERE id=%s',(Jsonb({'settled':True}),run['id']))
             row=con.execute('UPDATE localro.accounts SET doc=%s,rev=rev+1 WHERE id=%s RETURNING *',(Jsonb(doc),aid)).fetchone()
             reply=client_reply({'rev':row['rev']})
+            if unfinished_story:
+                reply['unfinishedStory']=unfinished_story
+                # Previously opened tabs only understand full-document corrections.
+                if b.get('unfinishedStoryReceipt')!=1:reply['doc']=doc
+            if proof and RULES['stages'][proof['stage']].get('story'):reply['storyItems']=story_items
             con.execute('INSERT INTO localro.writes VALUES(%s,%s,%s,%s)',(aid,wid,digest,Jsonb(reply)))
             return reply
         if action in ('enter','env','questions/decline'):return {'ok':True}
@@ -196,17 +283,24 @@ def dispatch(method,action,b,token):
             stage=b.get('stage');cid=b.get('char');key=b.get('key') or secrets.token_hex(10)
             chars=json.loads(a['doc'].get('characters.v1','[]'))
             if not isinstance(stage,str) or not any(c['id']==cid for c in chars):raise Reject('bad')
+            if RULES['stages'].get(stage,{}).get('story') and (type(b.get('storyProtocol')) is not int or b['storyProtocol']!=1):raise Reject('storyVersion',426)
             old=con.execute('SELECT * FROM localro.runs WHERE account=%s AND key=%s',(aid,key)).fetchone()
             if old:
                 if old['stage']!=stage or old['character_id']!=cid or old['request']!=b:raise Reject('intent',409)
-                return {'run':old['id'],'cap':run_cap(stage,b)}
+                return run_reply(con,a,old)
             rid=secrets.token_urlsafe(24)
             con.execute('INSERT INTO localro.runs(id,account,key,character_id,stage,request) VALUES(%s,%s,%s,%s,%s,%s)',(rid,aid,key,cid,stage,Jsonb(b)))
-            return {'run':rid,'inc':0,'cap':run_cap(stage,b)}
+            current=con.execute('SELECT * FROM localro.runs WHERE id=%s',(rid,)).fetchone()
+            return run_reply(con,a,current)|{'inc':0}
         if action=='rare':return {'rare':False}
         if action=='op':
             op=b.get('op')
+            if op in ('storyValidate','storyOffers','projectionNormalize'):raise Reject('unsupported',501)
             if op=='tick':return {'ok':True}
+            if op=='gacha' and 'ball' not in b:
+                # oT reads status and does not apply a save projection. Viewing
+                # the NPC must not advance the authoritative save revision.
+                return {'gacha':native(a['doc'],b)['gacha']}
             if op=='runstate':
                 r=con.execute('SELECT result FROM localro.runs WHERE account=%s AND key=%s',(aid,b.get('key'))).fetchone()
                 return {'s':'done' if r and r['result'] else 'open'}
@@ -294,8 +388,9 @@ def validate_run(run,body):
     elapsed=time.time()-run['started'].timestamp()
     speed=run['request'].get('speed',1)
     if type(speed) is not int or speed not in (1,2,3) or seconds>elapsed*speed+10:raise Reject('clock')
-    pool={m for w in stage.get('waves',[]) for m in w['pool']}|{b['id'] for b in stage.get('bosses',[])}
-    if any(m not in pool or type(n) is not int or n<0 for m,n in kills.items()):raise Reject('kills')
+    # Membership (including skill summons) is checked by the original rule
+    # registry in nativeTransaction before any loot or account write commits.
+    if any(type(n) is not int or n<0 for n in kills.values()):raise Reject('kills')
     if sum(kills.values())>max(100,seconds*100):raise Reject('kills')
 
 async def api(request):

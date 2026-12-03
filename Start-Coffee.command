@@ -18,12 +18,11 @@ path=Path('.env')
 if not path.exists():
     with path.open('x') as stream:stream.write('COFFEE_DB_PASSWORD='+secrets.token_hex(32)+'\nCOFFEE_PORT=8787\n')
 PY
-docker compose up -d --build
-docker compose up -d --no-deps --force-recreate web
+python3 -X utf8 scripts/repair-db.py --startup
 python3 - <<'PY'
 from pathlib import Path
 port='8786'
-for line in Path('.env').read_text('utf8-sig').splitlines():
+for line in Path('.env').read_text('utf-8-sig').splitlines():
     if line.startswith('COFFEE_PORT=') and line[12:].isdigit():port=line[12:]
 print('Coffee RO: http://127.0.0.1:'+port+'/')
 PY
