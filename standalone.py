@@ -10,11 +10,13 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import time
 
 from aiohttp import web, WSMsgType
 import psycopg
 import tower
+import coop
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -111,6 +113,13 @@ def authenticate(con,token):
     row=con.execute('SELECT a.* FROM localro.accounts a JOIN localro.sessions s ON s.account=a.id WHERE s.token=%s AND s.expires>now() FOR UPDATE OF a',(digest,)).fetchone()
     if not row: raise Reject('session',401)
     return upgrade_second_jobs(con,row)
+
+def coop_identity(token):
+    """Resolve an existing unexpired session without reading or migrating saves."""
+    digest=hashlib.sha256(token.encode()).hexdigest()
+    with connect() as con:
+        row=con.execute('SELECT a.id,a.name FROM localro.accounts a JOIN localro.sessions s ON s.account=a.id WHERE s.token=%s AND s.expires>now()',(digest,)).fetchone()
+    return (str(row['id']),row['name']) if row else None
 
 def upgrade_second_jobs(con,a):
     chars=json.loads(a['doc'].get('characters.v1','[]'))
@@ -343,13 +352,20 @@ async def socket(request):
 async def index(request):return web.FileResponse(ROOT/'client/index.html')
 
 def main():
-    with connect() as con:con.execute((ROOT/'standalone-schema.sql').read_text('utf8'))
-    app=web.Application(client_max_size=8*1024*1024)
-    app.router.add_route('*','/api/{action:.*}',api)
-    app.router.add_get('/ws',socket)
-    app.router.add_get('/ws-run',socket)
-    app.router.add_get('/',index)
-    app.router.add_static('/',ROOT/'client',show_index=False)
+    if '--coop-only' in sys.argv[1:]:
+        # Optional private-network test service: existing DB and account API,
+        # but no game client, save endpoints or other game WebSockets.
+        app=web.Application(client_max_size=4096)
+        coop.install_coop_only(app,coop_identity,ROOT,api)
+    else:
+        with connect() as con:con.execute((ROOT/'standalone-schema.sql').read_text('utf8'))
+        app=web.Application(client_max_size=8*1024*1024)
+        app.router.add_route('*','/api/{action:.*}',api)
+        app.router.add_get('/ws',socket)
+        app.router.add_get('/ws-run',socket)
+        app.router.add_get('/',index)
+        coop.install_coop(app,coop_identity,ROOT)
+        app.router.add_static('/',ROOT/'client',show_index=False)
     web.run_app(app,host='0.0.0.0',port=8786,access_log=None)
 
 if __name__=='__main__':main()

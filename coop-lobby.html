@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>私人合作房間｜連線測試</title>
+<style>
+:root{color-scheme:dark; font-family:system-ui,sans-serif; background:#14222d; color:#e4eef4}
+main{max-width:720px; padding:24px; margin:auto}
+section{margin:16px 0;padding:20px;background:#203545;border-radius:12px}
+button,input{font:inherit; padding:8px; margin:4px; max-width:100%; box-sizing:border-box}
+button{cursor:pointer}button:disabled{cursor:default}
+#board{width:100%;height:auto;background:#152733;border:1px solid #557383;border-radius:8px;touch-action:none}
+#status{min-height:1.3em;color:#ffc27d}code{overflow-wrap:anywhere}
+ul{padding-left:20px}label{display:inline-block}strong{color:#a8e2d7}
+</style>
+<script defer src="/coop.js"></script>
+</head>
+<body><main>
+<h1>私人合作房間</h1>
+<p>第一階段：測試 2～4 人連線、房間隔離、準備狀態與位置同步。這不是遊戲副本，不會發放經驗或裝備。</p>
+<p id="status" role="status" aria-live="polite">請用既有本機遊戲帳號登入。</p>
+<section id="sign-in">
+<form id="login"><label>帳號 <input id="name" autocomplete="username" required maxlength="16"></label>
+<label>密碼 <input id="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+<button id="login-button">登入連線測試</button></form>
+</section>
+<section id="actions" hidden>
+<p>已登入：<strong id="me"></strong> <button id="logout">登出</button></p>
+<button id="create">建立私人房間</button>
+<label>邀請碼 <input id="code" maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false"></label><button id="join">加入房間</button>
+</section>
+<section id="room" hidden>
+<p>房間邀請碼：<strong><code id="invite"></code></strong></p>
+<p>請將邀請碼私下傳給朋友，房間最多 4 人。</p>
+<ul id="members"></ul>
+<button id="ready">準備完成</button> <button id="leave">離開房間</button>
+<h2>即時位置同步測試</h2>
+<p>點擊下方區域來移動自己的標記。其他房間成員會看到相同位置。</p>
+<canvas width="680" height="320" id="board" aria-label="點擊測試位置同步"></canvas>
+</section>
+</main></body></html>
