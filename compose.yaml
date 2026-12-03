@@ -24,5 +24,16 @@ services:
       - "127.0.0.1:${COFFEE_PORT:-8786}:8786"
     volumes:
       - ./client:/app/client:ro
+  coop-test:
+    profiles: ["coop-test"]
+    build: .
+    command: ["python", "standalone.py", "--coop-only"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://coffee:${COFFEE_DB_PASSWORD:?Set COFFEE_DB_PASSWORD}@db:5432/coffee
+    ports:
+      - "127.0.0.1:${COFFEE_COOP_PORT:-8791}:8786"
 volumes:
   coffee-data:
