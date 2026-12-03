@@ -17,7 +17,7 @@ class TransferServer(ThreadingHTTPServer):
 def game_url():
     env=ROOT/'.env';port='8787'
     if env.exists():
-        for line in env.read_text('utf8-sig').splitlines():
+        for line in env.read_text('utf-8-sig').splitlines():
             if line.startswith('COFFEE_PORT=') and line[12:].isdigit():port=line[12:]
     return f'http://127.0.0.1:{port}/'
 
